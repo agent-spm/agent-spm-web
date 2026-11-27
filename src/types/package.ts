@@ -49,6 +49,14 @@ export interface Package {
   fileCount?: number;
   integrity?: string;
   readmeSource?: "github-skill" | "github-readme" | "generated";
+  sourceType?: "native" | "indexed" | "mirrored";
+  claimStatus?: "claimed" | "unclaimed";
+  upstreamRepo?: string;
+  upstreamBranch?: string;
+  upstreamPath?: string;
+  upstreamCommit?: string;
+  authorHandle?: string;
+  status?: string;
 }
 
 export interface PackageSearchResult {
@@ -64,6 +72,11 @@ export interface PackageSearchResult {
   updatedAt: string;
   verified?: boolean;
   securityScore?: number;
+  sourceType?: "native" | "indexed" | "mirrored";
+  claimStatus?: "claimed" | "unclaimed";
+  upstreamRepo?: string;
+  authorHandle?: string;
+  license?: string;
 }
 
 export interface PackageSearchResponse {
