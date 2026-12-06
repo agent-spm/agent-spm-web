@@ -1,6 +1,8 @@
 import { NextResponse } from "next/server";
 import { buildAuthIdentityLookup, requireSuperAdmin } from "@/lib/auth/admin-guard";
 import { formatStorageBytes } from "@/lib/admin/plan-grants";
+import { SYSTEM_INDEXER_OWNER_ID } from "@/lib/curated/hybrid-publisher";
+import { scanSkillFiles, type SkillScanFinding } from "@/lib/security/skill-scanner";
 import { isMissingColumnError } from "@/lib/supabase/postgrest-errors";
 
 export async function GET() {
@@ -60,18 +62,40 @@ export async function GET() {
       if (isQuarantined) flags.push("Quarantined");
       else if (needsReview) flags.push("Flagged");
 
+      const publisherDisplay =
+        p.owner_id === SYSTEM_INDEXER_OWNER_ID
+          ? p.author_handle
+            ? `Agent SPM Bot (@${p.author_handle})`
+            : "Agent SPM Bot"
+          : ownerInfo
+            ? `${ownerInfo.name} (${ownerInfo.email})`
+            : p.owner_id || "community";
+
+      const publisherEmail =
+        p.owner_id === SYSTEM_INDEXER_OWNER_ID
+          ? "agent-spm[bot]"
+          : ownerInfo?.email || p.owner_id || "community";
+
+      if (p.source_type === "mirrored") flags.push("Mirrored");
+      else if (p.source_type === "indexed") flags.push("Indexed");
+
       return {
         id: p.id,
         rawName: p.name,
         slug: fullName,
         version: p.latest_version || "1.0.0",
-        publisher: ownerInfo ? `${ownerInfo.name} (${ownerInfo.email})` : p.owner_id || "community",
-        publisherEmail: ownerInfo?.email || p.owner_id || "community",
+        publisher: publisherDisplay,
+        publisherEmail,
         downloads: (p.total_downloads || 0).toLocaleString(),
         size: formatStorageBytes(sizeBytes),
         verified: Boolean(p.verified),
         visibility: p.visibility || "public",
         status: p.status || "published",
+        sourceType: p.source_type || "native",
+        claimStatus: p.claim_status || "claimed",
+        upstreamRepo: p.upstream_repo || null,
+        upstreamPath: p.upstream_path || null,
+        license: p.license || "MIT",
         flags,
         takedown: isQuarantined,
       };
@@ -99,11 +123,64 @@ export async function POST(request: Request) {
     const action = String(body.action || "");
 
     if (action === "run_ast_scan") {
-      const { data: pkgs } = await adminSupabase
+      const { data: pkgs, error: scanQueryErr } = await adminSupabase
         .from("packages")
-        .select("id, name, description, verified, visibility");
-      const totalScanned = (pkgs || []).length;
-      const unverifiedCount = (pkgs || []).filter((p) => !p.verified).length;
+        .select("*");
+
+      if (scanQueryErr) {
+        return NextResponse.json({ error: scanQueryErr.message }, { status: 500 });
+      }
+
+      const pkgList = pkgs || [];
+      const totalScanned = pkgList.length;
+      const unverifiedCount = pkgList.filter((p) => !p.verified).length;
+      const blockerDetails: Array<{ packageName: string; findings: SkillScanFinding[] }> = [];
+
+      const CONCURRENCY = 5;
+      for (let i = 0; i < pkgList.length; i += CONCURRENCY) {
+        const batch = pkgList.slice(i, i + CONCURRENCY);
+        await Promise.all(
+          batch.map(async (p) => {
+            const repoSlug = (
+              (typeof p.upstream_repo === "string" && p.upstream_repo) ||
+              (typeof p.github_repo === "string" && p.github_repo) ||
+              ""
+            ).trim();
+            if (!/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(repoSlug)) return;
+
+            const ref =
+              (typeof p.upstream_commit === "string" && /^[a-f0-9]{40}$/i.test(p.upstream_commit)
+                ? p.upstream_commit
+                : "") ||
+              (typeof p.upstream_branch === "string" && p.upstream_branch) ||
+              "main";
+            const cleanPath =
+              typeof p.upstream_path === "string"
+                ? p.upstream_path.trim().replace(/^\/+|\/+$/g, "")
+                : "";
+            const prefix = cleanPath ? `${cleanPath}/` : "";
+            const rawUrl = `https://raw.githubusercontent.com/${repoSlug}/${encodeURIComponent(ref)}/${prefix}SKILL.md`;
+
+            try {
+              const res = await fetch(rawUrl, {
+                cache: "no-store",
+                signal: AbortSignal.timeout(2500),
+              });
+              if (!res.ok) return;
+              const skillMd = await res.text();
+              const scan = scanSkillFiles({ "SKILL.md": skillMd });
+              if (!scan.passed) {
+                blockerDetails.push({
+                  packageName: p.name,
+                  findings: scan.findings,
+                });
+              }
+            } catch {
+              // Skip remote fetch timeouts during registry-wide scan
+            }
+          })
+        );
+      }
 
       await adminSupabase.from("audit_log").insert({
         actor_id: ctx.publicUserId,
@@ -111,17 +188,20 @@ export async function POST(request: Request) {
         target_type: "registry",
         target_name: `${totalScanned} packages`,
         metadata: {
-          severity: "info",
+          severity: blockerDetails.length > 0 ? "warning" : "info",
           email: ctx.user.email,
           totalScanned,
           unverifiedCount,
+          securityBlockers: blockerDetails.length,
         },
       });
 
       return NextResponse.json({
         success: true,
         totalScanned,
-        flagged: unverifiedCount,
+        flagged: blockerDetails.length + unverifiedCount,
+        securityBlockers: blockerDetails.length,
+        blockerDetails,
       });
     }
 
