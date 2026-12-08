@@ -1,6 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import dns from "node:dns";
-import { gzipSync } from "node:zlib";
+import {
+  buildCuratedPackageBundle,
+  buildNativePackageBundle,
+} from "@/lib/packaging/deterministic-tgz";
 import { getSupabaseServiceClient } from "@/lib/supabase/service";
 import { downloadApiLimiter, getClientIp } from "@/lib/security/rate-limit";
 
@@ -16,53 +19,6 @@ const VALID_PKG_REGEX = /^(@[a-zA-Z0-9_.-]+\/)?[a-zA-Z0-9_.-]+$/;
 const VALID_VER_REGEX = /^[a-zA-Z0-9_.+-]{1,40}$/;
 const VALID_REPO_REGEX = /^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/;
 const ALLOWED_GITHUB_HOSTS = new Set(["github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"]);
-
-interface TarEntry {
-  path: string;
-  content: Buffer;
-}
-
-/** Build a valid POSIX ustar .tar.gz buffer in memory with zero external dependencies. */
-function buildTgzArchive(entries: TarEntry[]): Buffer {
-  const blocks: Buffer[] = [];
-  const mtimeOctal = Math.floor(Date.now() / 1000).toString(8).padStart(11, "0");
-
-  for (const entry of entries) {
-    const header = Buffer.alloc(512, 0);
-    const nameBuf = Buffer.from(entry.path.slice(0, 99), "utf8");
-    nameBuf.copy(header, 0);
-
-    header.write("0000644\0", 100, "ascii");
-    header.write("0000000\0", 108, "ascii");
-    header.write("0000000\0", 116, "ascii");
-    header.write(entry.content.length.toString(8).padStart(11, "0") + "\0", 124, "ascii");
-    header.write(mtimeOctal + "\0", 136, "ascii");
-    header.write("        ", 148, "ascii"); // checksum placeholder
-    header.write("0", 156, "ascii"); // regular file
-    header.write("ustar\0", 257, "ascii");
-    header.write("00", 263, "ascii");
-
-    let checksum = 0;
-    for (let i = 0; i < 512; i++) {
-      checksum += header[i];
-    }
-    header.write(checksum.toString(8).padStart(6, "0") + "\0 ", 148, "ascii");
-
-    blocks.push(header);
-
-    if (entry.content.length > 0) {
-      blocks.push(entry.content);
-      const remainder = entry.content.length % 512;
-      if (remainder !== 0) {
-        blocks.push(Buffer.alloc(512 - remainder, 0));
-      }
-    }
-  }
-
-  // Standard 1024-byte zero EOF marker
-  blocks.push(Buffer.alloc(1024, 0));
-  return gzipSync(Buffer.concat(blocks));
-}
 
 async function fetchTextWithTimeout(url: string, timeoutMs = 1200): Promise<string | null> {
   try {
@@ -217,48 +173,109 @@ export async function GET(request: NextRequest) {
 
     if (!tarballBuffer) {
       tarballSource = "registry-archive";
-      const repoSlug = (pkg.github_repo || "").trim();
-      const [skillMd, readmeMd] = VALID_REPO_REGEX.test(repoSlug)
+      const upstreamRepoRaw =
+        typeof pkg.upstream_repo === "string" && VALID_REPO_REGEX.test(pkg.upstream_repo.trim())
+          ? pkg.upstream_repo.trim()
+          : "";
+      const fallbackRepoSlug = VALID_REPO_REGEX.test((pkg.github_repo || "").trim())
+        ? (pkg.github_repo || "").trim()
+        : "";
+      const repoSlug = upstreamRepoRaw || fallbackRepoSlug;
+      const ref =
+        (typeof pkg.upstream_commit === "string" && /^[a-f0-9]{40}$/i.test(pkg.upstream_commit.trim())
+          ? pkg.upstream_commit.trim()
+          : "") ||
+        (typeof pkg.upstream_branch === "string" && pkg.upstream_branch.trim()
+          ? pkg.upstream_branch.trim()
+          : "main");
+      const upstreamPath =
+        typeof pkg.upstream_path === "string"
+          ? pkg.upstream_path.trim().replace(/^\/+|\/+$/g, "")
+          : "";
+      const pathPrefix = upstreamPath ? `${upstreamPath}/` : "";
+      const encodedRef = encodeURIComponent(ref);
+      const isCuratedSource =
+        pkg.source_type === "indexed" || pkg.source_type === "mirrored";
+
+      const [skillMd, readmeMd, spmYamlTxt, licenseTxt] = repoSlug
         ? await Promise.all([
-            fetchTextWithTimeout(`https://raw.githubusercontent.com/${repoSlug}/main/SKILL.md`),
-            fetchTextWithTimeout(`https://raw.githubusercontent.com/${repoSlug}/main/README.md`),
+            fetchTextWithTimeout(
+              `https://raw.githubusercontent.com/${repoSlug}/${encodedRef}/${pathPrefix}SKILL.md`,
+              3000
+            ),
+            fetchTextWithTimeout(
+              `https://raw.githubusercontent.com/${repoSlug}/${encodedRef}/${pathPrefix}README.md`,
+              2500
+            ),
+            !isCuratedSource
+              ? fetchTextWithTimeout(
+                  `https://raw.githubusercontent.com/${repoSlug}/${encodedRef}/${pathPrefix}spm.yaml`,
+                  2000
+                )
+              : Promise.resolve(null),
+            isCuratedSource
+              ? fetchTextWithTimeout(
+                  `https://raw.githubusercontent.com/${repoSlug}/${encodedRef}/LICENSE`,
+                  2000
+                ).then(
+                  (txt) =>
+                    txt ??
+                    fetchTextWithTimeout(
+                      `https://raw.githubusercontent.com/${repoSlug}/${encodedRef}/LICENSE.md`,
+                      1500
+                    )
+                )
+              : Promise.resolve(null),
           ])
-        : [null, null];
+        : [null, null, null, null];
 
-      const manifestYaml = [
-        `name: ${JSON.stringify(pkg.name)}`,
-        `version: ${JSON.stringify(resolvedVer.version)}`,
-        `description: ${JSON.stringify(pkg.description || "Agent SPM skill package")}`,
-        `license: "MIT"`,
-        repoSlug ? `repository: "https://github.com/${repoSlug}"` : null,
-        resolvedVer.integrity && resolvedVer.integrity !== "unrecorded"
-          ? `integrity: ${JSON.stringify(resolvedVer.integrity)}`
-          : null,
-        "",
-      ]
-        .filter((line): line is string => line !== null)
-        .join("\n");
-
-      const fallbackSkill = [
-        `# ${pkg.name}`,
-        "",
-        pkg.description || "Autonomous agent skill package from Agent SPM Registry.",
-        "",
-        "## Install",
-        "```bash",
-        `spm install ${rawPkg}`,
-        "```",
-        "",
-      ].join("\n");
-
-      const entries: TarEntry[] = [
-        { path: "package/spm.yaml", content: Buffer.from(manifestYaml, "utf8") },
-        { path: "package/SKILL.md", content: Buffer.from(skillMd || fallbackSkill, "utf8") },
-      ];
-      if (readmeMd) {
-        entries.push({ path: "package/README.md", content: Buffer.from(readmeMd, "utf8") });
+      if (isCuratedSource && repoSlug && skillMd) {
+        const authorHandle =
+          (typeof pkg.author_handle === "string" && pkg.author_handle.trim()) ||
+          repoSlug.split("/")[0]?.toLowerCase() ||
+          "upstream";
+        const bundled = buildCuratedPackageBundle({
+          scopedName: pkg.name,
+          leafName,
+          version: String(resolvedVer.version),
+          description: pkg.description || "Agent SPM curated skill package",
+          license: typeof pkg.license === "string" && pkg.license.trim() ? pkg.license.trim() : "UNKNOWN",
+          authorHandle,
+          upstreamRepo: repoSlug,
+          upstreamBranch:
+            typeof pkg.upstream_branch === "string" && pkg.upstream_branch.trim()
+              ? pkg.upstream_branch.trim()
+              : "main",
+          upstreamPath,
+          upstreamCommit: typeof pkg.upstream_commit === "string" ? pkg.upstream_commit : "",
+          skillMarkdown: skillMd,
+          readmeMarkdown: readmeMd,
+          licenseText: licenseTxt,
+        });
+        tarballBuffer = bundled.buffer;
+      } else {
+        const pkgScope =
+          pkg.name.startsWith("@") && pkg.name.includes("/")
+            ? pkg.name.split("/")[0]
+            : "@agent-spm";
+        const nativeBundled = buildNativePackageBundle({
+          scopedName: pkg.name,
+          leafName,
+          scope: pkgScope,
+          version: String(resolvedVer.version),
+          description: pkg.description || "Autonomous agent skill package from Agent SPM Registry.",
+          license:
+            typeof pkg.license === "string" && pkg.license.trim()
+              ? pkg.license.trim()
+              : "MIT",
+          repoSlug: repoSlug || null,
+          skillMarkdown: skillMd,
+          spmYaml: spmYamlTxt,
+          readmeMarkdown: readmeMd,
+          licenseText: licenseTxt,
+        });
+        tarballBuffer = nativeBundled.buffer;
       }
-      tarballBuffer = buildTgzArchive(entries);
     }
 
     // Atomically increment download counters across scoped/unscoped mirrors
