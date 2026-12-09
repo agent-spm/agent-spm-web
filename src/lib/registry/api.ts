@@ -105,6 +105,22 @@ function stripYamlFrontmatter(markdown: string): string {
   return markdown.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n*/, "").trim();
 }
 
+function normalizeCuratedSourceType(
+  raw?: string | null
+): "native" | "indexed" | "mirrored" | undefined {
+  if (raw === "native" || raw === "indexed" || raw === "mirrored") {
+    return raw;
+  }
+  return undefined;
+}
+
+function normalizeClaimStatus(raw?: string | null): "claimed" | "unclaimed" | undefined {
+  if (raw === "claimed" || raw === "unclaimed") {
+    return raw;
+  }
+  return undefined;
+}
+
 async function resolvePackageReadme(options: {
   repositoryUrl: string;
   pkgName: string;
@@ -113,6 +129,10 @@ async function resolvePackageReadme(options: {
   description: string;
   latestVersion: string;
   verified: boolean;
+  upstreamRepo?: string | null;
+  upstreamBranch?: string | null;
+  upstreamPath?: string | null;
+  upstreamCommit?: string | null;
 }): Promise<{ readme: string; readmeSource: "github-skill" | "github-readme" | "generated" }> {
   const {
     repositoryUrl,
@@ -121,30 +141,55 @@ async function resolvePackageReadme(options: {
     description,
     latestVersion,
     verified,
+    upstreamRepo,
+    upstreamBranch,
+    upstreamPath,
+    upstreamCommit,
   } = options;
+
+  const tryFetchRawUrl = async (rawUrl: string): Promise<string | null> => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 1400);
+    try {
+      const res = await fetch(rawUrl, { signal: controller.signal, cache: "no-store" });
+      if (!res.ok) return null;
+      const txt = await res.text();
+      return txt.trim() || null;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  if (upstreamRepo && /^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(upstreamRepo.trim())) {
+    const ref =
+      upstreamCommit && /^[a-f0-9]{40}$/i.test(upstreamCommit.trim())
+        ? upstreamCommit.trim()
+        : upstreamBranch?.trim() || "main";
+    const cleanPath = upstreamPath?.trim().replace(/^\/+|\/+$/g, "") || "";
+    const prefix = cleanPath ? `${cleanPath}/` : "";
+    const upstreamBase = `https://raw.githubusercontent.com/${upstreamRepo.trim()}/${encodeURIComponent(ref)}/${prefix}`;
+
+    const upstreamSkillMd = await tryFetchRawUrl(`${upstreamBase}SKILL.md`);
+    if (upstreamSkillMd) {
+      const cleaned = stripYamlFrontmatter(upstreamSkillMd);
+      if (cleaned.length > 20) {
+        return { readme: cleaned, readmeSource: "github-skill" };
+      }
+    }
+
+    const upstreamReadme = await tryFetchRawUrl(`${upstreamBase}README.md`);
+    if (upstreamReadme && upstreamReadme.length > 90) {
+      return { readme: upstreamReadme, readmeSource: "github-readme" };
+    }
+  }
 
   const ghMatch = repositoryUrl.match(/^https:\/\/github\.com\/([^/]+\/[^/]+?)(?:\.git|\/)?$/);
   if (ghMatch) {
     const repoSlug = ghMatch[1];
-    const tryFetchRaw = async (filename: string): Promise<string | null> => {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 900);
-      try {
-        const res = await fetch(
-          `https://raw.githubusercontent.com/${repoSlug}/main/${filename}`,
-          { signal: controller.signal, cache: "no-store" }
-        );
-        if (!res.ok) return null;
-        const txt = await res.text();
-        return txt.trim() || null;
-      } catch {
-        return null;
-      } finally {
-        clearTimeout(timer);
-      }
-    };
 
-    const skillMd = await tryFetchRaw("SKILL.md");
+    const skillMd = await tryFetchRawUrl(`https://raw.githubusercontent.com/${repoSlug}/main/SKILL.md`);
     if (skillMd) {
       const cleaned = stripYamlFrontmatter(skillMd);
       if (cleaned.length > 20) {
@@ -152,7 +197,7 @@ async function resolvePackageReadme(options: {
       }
     }
 
-    const ghReadme = await tryFetchRaw("README.md");
+    const ghReadme = await tryFetchRawUrl(`https://raw.githubusercontent.com/${repoSlug}/main/README.md`);
     if (ghReadme && ghReadme.length > 90) {
       return { readme: ghReadme, readmeSource: "github-readme" };
     }
@@ -261,12 +306,35 @@ class RegistryApiClient {
       }
 
       const q = (params.query || "").toLowerCase().trim();
-      let filtered = data.filter((p: { status?: string | null }) => p.status !== "quarantined");
+      interface SearchRow {
+        id: string;
+        name: string;
+        description?: string | null;
+        latest_version?: string | null;
+        total_downloads?: number | null;
+        updated_at?: string | null;
+        created_at?: string | null;
+        verified?: boolean | null;
+        status?: string | null;
+        source_type?: string | null;
+        claim_status?: string | null;
+        upstream_repo?: string | null;
+        author_handle?: string | null;
+        license?: string | null;
+      }
+      let filtered = (data as SearchRow[]).filter((p) => p.status !== "quarantined");
       if (q) {
         filtered = filtered.filter((p) => {
           const pkgName = p.name.toLowerCase();
           const desc = (p.description || "").toLowerCase();
-          return pkgName.includes(q) || desc.includes(q);
+          const upstreamRepo = (p.upstream_repo || "").toLowerCase();
+          const authorHandle = (p.author_handle || "").toLowerCase();
+          return (
+            pkgName.includes(q) ||
+            desc.includes(q) ||
+            upstreamRepo.includes(q) ||
+            authorHandle.includes(q)
+          );
         });
       }
 
@@ -310,13 +378,20 @@ class RegistryApiClient {
           name: rawName,
           description: p.description?.trim() || "Autonomous agent procedural execution package.",
           latestVersion: p.latest_version || "1.0.0",
-          author: derivePackageAuthor(namespace),
+          author: p.author_handle
+            ? { name: p.author_handle, githubUsername: p.author_handle }
+            : derivePackageAuthor(namespace),
           totalDownloads: p.total_downloads || 0,
           weeklyDownloads: Math.floor((p.total_downloads || 0) / 4),
           keywords: buildPackageKeywords(p.name, p.description),
           updatedAt: p.updated_at || p.created_at || "2026-05-23",
           verified: Boolean(p.verified),
           securityScore: p.verified ? 98 : 92,
+          sourceType: normalizeCuratedSourceType(p.source_type),
+          claimStatus: normalizeClaimStatus(p.claim_status),
+          upstreamRepo: p.upstream_repo || undefined,
+          authorHandle: p.author_handle || undefined,
+          license: p.license || undefined,
         };
       });
 
@@ -351,6 +426,15 @@ class RegistryApiClient {
       verified?: boolean | null;
       created_at: string;
       updated_at?: string | null;
+      status?: string | null;
+      source_type?: string | null;
+      claim_status?: string | null;
+      upstream_repo?: string | null;
+      upstream_branch?: string | null;
+      upstream_path?: string | null;
+      upstream_commit?: string | null;
+      license?: string | null;
+      author_handle?: string | null;
     }
     const supabase = this.getSupabase();
     if (!supabase) {
@@ -448,7 +532,14 @@ class RegistryApiClient {
       description: pkgData.description || "",
       latestVersion: pkgData.latest_version || "1.0.0",
       verified: verifiedFlag,
+      upstreamRepo: pkgData.upstream_repo,
+      upstreamBranch: pkgData.upstream_branch,
+      upstreamPath: pkgData.upstream_path,
+      upstreamCommit: pkgData.upstream_commit,
     });
+
+    const sourceType = normalizeCuratedSourceType(pkgData.source_type);
+    const claimStatus = normalizeClaimStatus(pkgData.claim_status);
 
     return {
       id: pkgData.id,
@@ -458,17 +549,19 @@ class RegistryApiClient {
       description: pkgData.description?.trim() || "Autonomous agent procedural execution package.",
       readme,
       readmeSource,
-      license: "MIT",
+      license: pkgData.license?.trim() || "MIT",
       repositoryUrl: normalizedRepoUrl,
       homepageUrl: "https://agent-spm.com",
       keywords: buildPackageKeywords(pkgData.name, pkgData.description),
       latestVersion: pkgData.latest_version || "1.0.0",
       versions,
-      author: derivePackageAuthor(
-        pkgData.name.startsWith("@") && pkgData.name.includes("/")
-          ? pkgData.name.split("/")[0]
-          : effectiveNs
-      ),
+      author: pkgData.author_handle
+        ? { name: pkgData.author_handle, githubUsername: pkgData.author_handle }
+        : derivePackageAuthor(
+            pkgData.name.startsWith("@") && pkgData.name.includes("/")
+              ? pkgData.name.split("/")[0]
+              : effectiveNs
+          ),
       dependencies: parsedDependencies,
       totalDownloads: pkgData.total_downloads || 0,
       weeklyDownloads: Math.floor((pkgData.total_downloads || 0) / 4),
@@ -479,6 +572,14 @@ class RegistryApiClient {
       sizeBytes: latestVersionObj?.sizeBytes,
       fileCount: latestVersionObj?.fileCount,
       integrity: latestVersionObj?.digest,
+      sourceType,
+      claimStatus,
+      upstreamRepo: pkgData.upstream_repo || undefined,
+      upstreamBranch: pkgData.upstream_branch || undefined,
+      upstreamPath: pkgData.upstream_path || undefined,
+      upstreamCommit: pkgData.upstream_commit || undefined,
+      authorHandle: pkgData.author_handle || undefined,
+      status: pkgData.status || undefined,
     };
   }
 
