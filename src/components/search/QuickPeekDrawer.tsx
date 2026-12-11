@@ -36,7 +36,8 @@ export function QuickPeekDrawer({ pkg, onClose }: QuickPeekDrawerProps) {
   const canonicalName = pkg.name.startsWith("@") && pkg.name.includes("/") ? pkg.name.split("/")[1] : pkg.name;
   const normalizedNs = pkg.namespace.startsWith("@") ? pkg.namespace : `@${pkg.namespace}`;
   const fullPackageId = `${normalizedNs}/${canonicalName}`;
-  const spmCmd = `spm install ${canonicalName}`;
+  const installTarget = normalizedNs !== "@agent-spm" ? fullPackageId : canonicalName;
+  const spmCmd = `spm install ${installTarget}`;
   const cursorConfig = JSON.stringify(
     {
       mcpServers: {

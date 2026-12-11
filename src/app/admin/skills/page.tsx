@@ -16,6 +16,8 @@ import {
   TerminalSquare,
   Globe,
   Lock,
+  GitFork,
+  Plus,
 } from "lucide-react";
 
 interface AdminSkillRow {
@@ -30,8 +32,41 @@ interface AdminSkillRow {
   verified: boolean;
   visibility: string;
   status: string;
+  sourceType?: string;
+  claimStatus?: string;
+  upstreamRepo?: string | null;
+  upstreamPath?: string | null;
+  license?: string;
   flags: string[];
   takedown: boolean;
+}
+
+interface InspectedRepoSkill {
+  skillName: string;
+  scopedName: string;
+  upstreamPath: string;
+  treeSha: string;
+  version: string;
+  description: string;
+  isDeprecatedFolder: boolean;
+  scan: {
+    passed: boolean;
+    riskLevel: string;
+    findings: Array<{ severity: string; rule: string; file: string; message: string }>;
+  };
+}
+
+interface InspectedRepoInfo {
+  fullSlug: string;
+  branch: string;
+  license: string;
+  licensePermissiveForMirror: boolean;
+  recommendedMode: "mirrored" | "indexed";
+  effectiveMode: "mirrored" | "indexed";
+  downgradedReason: string | null;
+  description: string;
+  totalDiscovered?: number;
+  truncated?: boolean;
 }
 
 export default function AdminSkillsRegistryPage() {
@@ -50,6 +85,20 @@ export default function AdminSkillsRegistryPage() {
   const [quarantineReason, setQuarantineReason] = useState(
     "Policy & security hold enforced by platform superadmin."
   );
+
+  // Curated GitHub Hybrid Import & Upstream Sync state (Super-Admin only)
+  const [showImportModal, setShowImportModal] = useState(false);
+  const [repoInput, setRepoInput] = useState("");
+  const [branchInput, setBranchInput] = useState("");
+  const [importMode, setImportMode] = useState<"auto" | "mirrored" | "indexed">("auto");
+  const [inspecting, setInspecting] = useState(false);
+  const [importing, setImporting] = useState(false);
+  const [importProgress, setImportProgress] = useState<string | null>(null);
+  const [syncingUpstream, setSyncingUpstream] = useState(false);
+  const [inspectedRepo, setInspectedRepo] = useState<InspectedRepoInfo | null>(null);
+  const [inspectedSkills, setInspectedSkills] = useState<InspectedRepoSkill[]>([]);
+  const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
+  const [importError, setImportError] = useState<string | null>(null);
 
   const loadSkills = useCallback(async () => {
     setLoading(true);
@@ -118,7 +167,7 @@ export default function AdminSkillsRegistryPage() {
       }
       showToast({
         title: "Registry Security Scan Complete",
-        message: `Scanned ${data.totalScanned} package(s); ${data.flagged} unverified package(s) in review queue.`,
+        message: `Scanned ${data.totalScanned} package(s); ${data.securityBlockers || 0} security blocker(s) and ${data.flagged} review item(s).`,
         type: data.flagged > 0 ? "warning" : "success",
       });
       await loadSkills();
@@ -130,6 +179,163 @@ export default function AdminSkillsRegistryPage() {
       });
     } finally {
       setScanning(false);
+    }
+  };
+
+  const handleInspectRepo = async () => {
+    setInspecting(true);
+    setImportError(null);
+    setInspectedRepo(null);
+    setInspectedSkills([]);
+    try {
+      const res = await fetch("/api/admin/skills/import", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "inspect",
+          repoInput,
+          branch: branchInput.trim() || undefined,
+          mode: importMode,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || "Failed to inspect repository.");
+      }
+      setInspectedRepo(data.repo);
+      const list = Array.isArray(data.skills) ? (data.skills as InspectedRepoSkill[]) : [];
+      setInspectedSkills(list);
+      setSelectedPaths(
+        new Set(
+          list
+            .filter((s) => s.scan.passed && !s.isDeprecatedFolder)
+            .map((s) => s.upstreamPath)
+        )
+      );
+    } catch (err: unknown) {
+      setImportError(err instanceof Error ? err.message : "Inspection failed.");
+    } finally {
+      setInspecting(false);
+    }
+  };
+
+  const handleConfirmImport = async () => {
+    if (!inspectedRepo || selectedPaths.size === 0) return;
+    setImporting(true);
+    setImportError(null);
+
+    const IMPORT_BATCH_SIZE = 5;
+    const allSelected = Array.from(selectedPaths);
+    const totalBatches = Math.ceil(allSelected.length / IMPORT_BATCH_SIZE);
+
+    const totals = { published: 0, skipped: 0, blocked: 0, failed: 0 };
+    const failedNotes: string[] = [];
+
+    try {
+      for (let batchIdx = 0; batchIdx < totalBatches; batchIdx++) {
+        const chunk = allSelected.slice(
+          batchIdx * IMPORT_BATCH_SIZE,
+          (batchIdx + 1) * IMPORT_BATCH_SIZE
+        );
+        setImportProgress(
+          `Batch ${batchIdx + 1}/${totalBatches} (${Math.min(
+            (batchIdx + 1) * IMPORT_BATCH_SIZE,
+            allSelected.length
+          )}/${allSelected.length})`
+        );
+
+        const res = await fetch("/api/admin/skills/import", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "import",
+            repoInput,
+            branch: branchInput.trim() || inspectedRepo.branch,
+            mode: importMode,
+            selectedPaths: chunk,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok && !data.summary) {
+          throw new Error(data.error || `Import batch ${batchIdx + 1} failed.`);
+        }
+        const s = data.summary || { published: 0, skipped: 0, blocked: 0, failed: 0 };
+        totals.published += Number(s.published || 0);
+        totals.skipped += Number(s.skipped || 0);
+        totals.blocked += Number(s.blocked || 0);
+        totals.failed += Number(s.failed || 0);
+
+        if (Array.isArray(data.results)) {
+          for (const r of data.results as Array<{
+            outcome?: string;
+            scopedName: string;
+            error?: string;
+            reason?: string;
+          }>) {
+            if (r.outcome === "failed" || r.outcome === "blocked_security") {
+              failedNotes.push(`${r.scopedName}: ${r.error || r.reason || "blocked/failed"}`);
+            }
+          }
+        }
+      }
+
+      showToast({
+        title: "Curated Import Complete",
+        message: `${totals.published} published, ${totals.skipped} skipped, ${totals.blocked} security blocked, ${totals.failed} failed.`,
+        type: totals.failed > 0 || totals.blocked > 0 ? "warning" : "success",
+      });
+
+      if (totals.published > 0 && failedNotes.length === 0) {
+        setShowImportModal(false);
+        setRepoInput("");
+        setBranchInput("");
+        setInspectedRepo(null);
+        setInspectedSkills([]);
+        await loadSkills();
+      } else if (totals.published > 0) {
+        await loadSkills();
+        setImportError(failedNotes.join(" | "));
+      } else {
+        setImportError(failedNotes.join(" | ") || "No skills were published.");
+      }
+    } catch (err: unknown) {
+      setImportError(err instanceof Error ? err.message : "Import failed.");
+    } finally {
+      setImportProgress(null);
+      setImporting(false);
+    }
+  };
+
+  const handleSyncUpstream = async () => {
+    setSyncingUpstream(true);
+    try {
+      const res = await fetch("/api/admin/skills/sync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || "Upstream sync failed.");
+      }
+      const reports = Array.isArray(data.reports) ? data.reports : [];
+      const updated = reports.reduce((acc: number, r: { updated?: number }) => acc + (r.updated || 0), 0);
+      const unchanged = reports.reduce((acc: number, r: { unchanged?: number }) => acc + (r.unchanged || 0), 0);
+      const deprecated = reports.reduce((acc: number, r: { deprecated?: number }) => acc + (r.deprecated || 0), 0);
+      showToast({
+        title: "Upstream Sync Finished",
+        message: `Checked ${data.reposChecked || 0} repos: ${updated} updated, ${unchanged} unchanged, ${deprecated} deprecated.`,
+        type: "success",
+      });
+      await loadSkills();
+    } catch (err: unknown) {
+      showToast({
+        title: "Upstream Sync Failed",
+        message: err instanceof Error ? err.message : "Could not sync upstream repositories.",
+        type: "error",
+      });
+    } finally {
+      setSyncingUpstream(false);
     }
   };
 
@@ -221,7 +427,31 @@ export default function AdminSkillsRegistryPage() {
           </p>
         </div>
 
-        <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <button
+            type="button"
+            onClick={() => {
+              setImportError(null);
+              setShowImportModal(true);
+            }}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#1B5FED] hover:bg-[#1650cc] text-white font-mono text-xs font-semibold cursor-pointer shadow-sm"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>Import GitHub Repo</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleSyncUpstream}
+            disabled={syncingUpstream}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-black/10 bg-white hover:bg-black/[0.03] text-black/80 font-mono text-xs font-semibold cursor-pointer disabled:opacity-50"
+          >
+            {syncingUpstream ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <GitFork className="w-3.5 h-3.5" />
+            )}
+            <span>Sync Upstream</span>
+          </button>
           <button
             type="button"
             onClick={loadSkills}
@@ -332,7 +562,7 @@ export default function AdminSkillsRegistryPage() {
                         v{skill.version}
                       </span>
                     </div>
-                    <div className="flex items-center gap-1.5 text-[10px] text-black/45 mt-1">
+                    <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-black/45 mt-1">
                       {skill.visibility === "private" ? (
                         <Lock className="w-3 h-3" />
                       ) : (
@@ -341,7 +571,24 @@ export default function AdminSkillsRegistryPage() {
                       <span>{skill.visibility}</span>
                       <span>·</span>
                       <span className="uppercase">{skill.status}</span>
+                      {skill.sourceType && skill.sourceType !== "native" && (
+                        <>
+                          <span>·</span>
+                          <span className="px-1.5 py-0.2 rounded bg-blue-50 text-blue-700 border border-blue-200 uppercase font-semibold">
+                            {skill.sourceType}
+                          </span>
+                          <span className="uppercase text-black/55">
+                            ({skill.claimStatus || "unclaimed"})
+                          </span>
+                        </>
+                      )}
                     </div>
+                    {skill.upstreamRepo && (
+                      <div className="text-[10px] text-black/45 mt-0.5 truncate max-w-[260px]">
+                        upstream: {skill.upstreamRepo}
+                        {skill.upstreamPath ? `/${skill.upstreamPath}` : ""}
+                      </div>
+                    )}
                   </td>
 
                   <td className="py-3.5 px-4">
@@ -423,6 +670,239 @@ export default function AdminSkillsRegistryPage() {
           </tbody>
         </table>
       </div>
+
+      {/* ── CURATED GITHUB IMPORT MODAL (SUPER-ADMIN ONLY) ── */}
+      {showImportModal && (
+        <div className="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="w-full max-w-2xl max-h-[88vh] flex flex-col rounded-2xl border border-black/10 bg-white shadow-2xl overflow-hidden">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-black/10 bg-[#F7F7F7]">
+              <div>
+                <h2 className="font-sans font-bold text-base text-black">
+                  Curated GitHub Import (Agent SPM Bot)
+                </h2>
+                <p className="font-mono text-[11px] text-black/55 mt-0.5">
+                  Index or mirror third-party skill repositories without personal GitHub history
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowImportModal(false)}
+                className="p-1.5 rounded-lg text-black/60 hover:bg-black/5 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 overflow-y-auto">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="sm:col-span-2">
+                  <label className="block font-mono text-[11px] uppercase font-semibold text-black/60 mb-1">
+                    GitHub Repository or Monorepo URL
+                  </label>
+                  <input
+                    type="text"
+                    value={repoInput}
+                    onChange={(e) => setRepoInput(e.target.value)}
+                    placeholder="mattpocock/skills or https://github.com/owner/repo"
+                    className="w-full px-3 py-2 rounded-lg border border-black/15 font-mono text-xs text-black focus:outline-none focus:border-[#1B5FED]"
+                  />
+                </div>
+                <div>
+                  <label className="block font-mono text-[11px] uppercase font-semibold text-black/60 mb-1">
+                    Branch (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={branchInput}
+                    onChange={(e) => setBranchInput(e.target.value)}
+                    placeholder="default branch"
+                    className="w-full px-3 py-2 rounded-lg border border-black/15 font-mono text-xs text-black focus:outline-none focus:border-[#1B5FED]"
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+                <div className="flex-1">
+                  <label className="block font-mono text-[11px] uppercase font-semibold text-black/60 mb-1">
+                    Hybrid Publishing Mode
+                  </label>
+                  <select
+                    value={importMode}
+                    onChange={(e) => setImportMode(e.target.value as typeof importMode)}
+                    className="w-full px-3 py-2 rounded-lg border border-black/15 font-mono text-xs text-black bg-white focus:outline-none focus:border-[#1B5FED]"
+                  >
+                    <option value="auto">Auto (Mirror MIT/Apache/BSD, Index otherwise)</option>
+                    <option value="mirrored">Mirrored (Bot repo + GitHub Release .tgz)</option>
+                    <option value="indexed">Indexed Only (Upstream link + deterministic bundle)</option>
+                  </select>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleInspectRepo}
+                  disabled={inspecting || !repoInput.trim()}
+                  className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-black hover:bg-black/85 text-white font-mono text-xs font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  {inspecting ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Search className="w-3.5 h-3.5" />
+                  )}
+                  <span>{inspecting ? "Inspecting..." : "Inspect Repo"}</span>
+                </button>
+              </div>
+
+              {importError && (
+                <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 font-mono text-xs text-red-700">
+                  {importError}
+                </div>
+              )}
+
+              {inspectedRepo && (
+                <div className="rounded-xl border border-black/10 bg-[#FAFAFA] p-3.5 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
+                    <div>
+                      <span className="font-bold text-black">{inspectedRepo.fullSlug}</span>
+                      <span className="text-black/50">@{inspectedRepo.branch}</span>
+                      <span className="ml-2 px-2 py-0.5 rounded bg-black/[0.06] text-black/75">
+                        License: {inspectedRepo.license}
+                      </span>
+                    </div>
+                    <span className="px-2 py-0.5 rounded bg-blue-50 text-blue-700 border border-blue-200 font-semibold uppercase">
+                      Mode: {inspectedRepo.effectiveMode}
+                    </span>
+                  </div>
+
+                  {inspectedRepo.downgradedReason && (
+                    <div className="rounded-md bg-amber-50 border border-amber-200 px-3 py-2 font-mono text-[11px] text-amber-800">
+                      {inspectedRepo.downgradedReason}
+                    </div>
+                  )}
+
+                  {inspectedRepo.truncated && (
+                    <div className="rounded-md bg-blue-50 border border-blue-200 px-3 py-2 font-mono text-[11px] text-blue-800">
+                      Showing first {inspectedSkills.length} of {inspectedRepo.totalDiscovered} discovered SKILL.md manifests. Use a subfolder URL (`/tree/branch/subdir`) to target more.
+                    </div>
+                  )}
+
+                  <div className="flex items-center justify-between font-mono text-[11px] text-black/60">
+                    <span>{inspectedSkills.length} skill(s) discovered</span>
+                    <div className="flex items-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSelectedPaths(
+                            new Set(inspectedSkills.filter((s) => s.scan.passed).map((s) => s.upstreamPath))
+                          )
+                        }
+                        className="text-[#1B5FED] hover:underline cursor-pointer"
+                      >
+                        Select all clean
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedPaths(new Set())}
+                        className="text-black/55 hover:underline cursor-pointer"
+                      >
+                        Clear
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="divide-y divide-black/10 border border-black/10 rounded-lg bg-white max-h-60 overflow-y-auto">
+                    {inspectedSkills.map((s) => {
+                      const checked = selectedPaths.has(s.upstreamPath);
+                      return (
+                        <label
+                          key={s.upstreamPath || s.scopedName}
+                          className="flex items-start gap-3 p-3 cursor-pointer hover:bg-black/[0.02]"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            disabled={!s.scan.passed}
+                            onChange={() => {
+                              const next = new Set(selectedPaths);
+                              if (checked) next.delete(s.upstreamPath);
+                              else next.add(s.upstreamPath);
+                              setSelectedPaths(next);
+                            }}
+                            className="mt-0.5"
+                          />
+                          <div className="min-w-0 flex-1 font-mono text-xs">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-bold text-black">{s.scopedName}</span>
+                              <span className="text-black/45">v{s.version}</span>
+                              {s.upstreamPath && (
+                                <span className="text-[10px] text-black/50">
+                                  ({s.upstreamPath})
+                                </span>
+                              )}
+                              {!s.scan.passed ? (
+                                <span className="px-1.5 py-0.5 rounded text-[10px] bg-red-100 text-red-700 font-bold">
+                                  BLOCKED
+                                </span>
+                              ) : s.scan.findings.length > 0 ? (
+                                <span className="px-1.5 py-0.5 rounded text-[10px] bg-amber-100 text-amber-800 font-bold">
+                                  WARNING
+                                </span>
+                              ) : (
+                                <span className="px-1.5 py-0.5 rounded text-[10px] bg-emerald-100 text-emerald-700 font-bold">
+                                  CLEAN
+                                </span>
+                              )}
+                            </div>
+                            <p className="font-sans text-xs text-black/65 mt-0.5 line-clamp-2">
+                              {s.description}
+                            </p>
+                            {s.scan.findings.length > 0 && (
+                              <div className="mt-1 text-[10px] text-red-700">
+                                {s.scan.findings.map((f) => `${f.rule}: ${f.message}`).join(" • ")}
+                              </div>
+                            )}
+                          </div>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center justify-between gap-3 px-5 py-3.5 border-t border-black/10 bg-[#F7F7F7]">
+              <span className="font-mono text-[11px] text-black/55">
+                {selectedPaths.size} skill(s) selected
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowImportModal(false)}
+                  className="px-4 py-2 rounded-lg border border-black/15 font-mono text-xs font-semibold text-black/70 hover:bg-black/5 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={handleConfirmImport}
+                  disabled={importing || !inspectedRepo || selectedPaths.size === 0}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#1B5FED] hover:bg-[#1650cc] text-white font-mono text-xs font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  {importing ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Plus className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    {importing
+                      ? importProgress || "Publishing as Agent SPM Bot..."
+                      : "Import Selected Skills"}
+                  </span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* ── QUARANTINE CONFIRMATION MODAL ── */}
       {quarantineTarget && (
