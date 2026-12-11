@@ -115,6 +115,11 @@ export default function PublishWizardPage() {
 
       const cleanPkgName = name.trim().toLowerCase().replace(/^@[^/]+\//, "").replace(/[^a-z0-9-_]/g, "-");
 
+      const sizeKb =
+        typeof data.sizeBytes === "number" && data.sizeBytes > 0
+          ? `${Math.max(1, Math.round(data.sizeBytes / 1024))} KB`
+          : "4 KB";
+
       addSkill({
         id: `skl_${cleanPkgName}_${Date.now()}`,
         scope,
@@ -134,9 +139,9 @@ export default function PublishWizardPage() {
         versions: [
           {
             version,
-            digest: "sha256:7b9a1e0f2d3c4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b",
-            signature: "spm_sig_ed25519:9e2b1c...",
-            tarballSize: "128 KB",
+            digest: typeof data.integrity === "string" && data.integrity ? `sha256:${data.integrity}` : "unrecorded",
+            signature: data.releaseUploaded ? "github-release-verified" : "registry-deterministic",
+            tarballSize: sizeKb,
             downloads: 0,
             publishedAt: new Date().toISOString(),
             publishedBy: userProfile?.name || "Workspace Developer",
@@ -175,8 +180,15 @@ export default function PublishWizardPage() {
     setRepoUrl(skillData.repoUrl);
     setLicense(skillData.license);
 
+    let publishedPayload: {
+      integrity?: string;
+      sizeBytes?: number;
+      repoUrl?: string;
+      releaseUploaded?: boolean;
+    } = {};
+
     try {
-      await fetch("/api/skills/publish", {
+      const res = await fetch("/api/skills/publish", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -188,11 +200,31 @@ export default function PublishWizardPage() {
           repoUrl: skillData.repoUrl,
         }),
       });
-    } catch (e) {
-      console.warn("Auto-publish to registry warning:", e);
+      const json = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        integrity?: string;
+        sizeBytes?: number;
+        repoUrl?: string;
+        releaseUploaded?: boolean;
+      };
+      if (!res.ok) {
+        throw new Error(json.error || `Failed to publish imported skill (HTTP ${res.status}).`);
+      }
+      publishedPayload = json;
+    } catch (e: unknown) {
+      showToast({
+        title: "Publish Failed",
+        message: e instanceof Error ? e.message : "Could not publish imported skill to registry.",
+        type: "error",
+      });
+      return;
     }
 
     const cleanPkgName = skillData.name.trim().toLowerCase().replace(/^@[^/]+\//, "");
+    const sizeKb =
+      typeof publishedPayload.sizeBytes === "number" && publishedPayload.sizeBytes > 0
+        ? `${Math.max(1, Math.round(publishedPayload.sizeBytes / 1024))} KB`
+        : "4 KB";
 
     addSkill({
       id: `skl_${cleanPkgName}_${Date.now()}`,
@@ -204,7 +236,7 @@ export default function PublishWizardPage() {
       description: skillData.description,
       license: skillData.license,
       readme: `# ${cleanPkgName}\n\n${skillData.description}\n\n## Source\nImported from [${skillData.repoUrl}](${skillData.repoUrl})\n\n## Installation\n\`\`\`bash\nspm install ${cleanPkgName}\n\`\`\``,
-      repositoryUrl: skillData.repoUrl,
+      repositoryUrl: publishedPayload.repoUrl || skillData.repoUrl,
       keywords: ["github-import", "agent", "tool", "mcp"],
       agentCompatibility: agents,
       totalDownloads: 0,
@@ -213,9 +245,12 @@ export default function PublishWizardPage() {
       versions: [
         {
           version: skillData.version,
-          digest: "sha256:8f3c1a93b4e72d1f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b",
-          signature: "spm_sig_ed25519:7e1a3b...",
-          tarballSize: "142 KB",
+          digest:
+            typeof publishedPayload.integrity === "string" && publishedPayload.integrity
+              ? `sha256:${publishedPayload.integrity}`
+              : "unrecorded",
+          signature: publishedPayload.releaseUploaded ? "github-release-verified" : "registry-deterministic",
+          tarballSize: sizeKb,
           downloads: 0,
           publishedAt: new Date().toISOString(),
           publishedBy: userProfile?.name || "Workspace Developer",

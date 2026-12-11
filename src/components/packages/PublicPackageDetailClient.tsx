@@ -3,7 +3,7 @@
 import React, { useState, useEffect } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { Download, Clock, ExternalLink, GitBranch, Terminal, BookOpen, Scale, User, Tag, Zap, Play, ShieldCheck, Shield, FileArchive, Fingerprint, Layers } from "lucide-react";
+import { Download, Clock, ExternalLink, GitBranch, Terminal, BookOpen, Scale, User, Tag, Zap, Play, ShieldCheck, Shield, FileArchive, Fingerprint, Layers, Loader2, AlertTriangle } from "lucide-react";
 import { formatNumber, timeAgo } from "@/lib/utils";
 import type { Package, PackageDependency, PackageVersion } from "@/types/package";
 import { CopyButton } from "@/components/ui/copy-button";
@@ -72,6 +72,51 @@ export const PublicPackageDetailClient: React.FC<PublicPackageDetailClientProps>
   const [isExecuting, setIsExecuting] = useState(false);
   const [execResult, setExecResult] = useState<string | null>(null);
   const [execLatency, setExecLatency] = useState(64);
+  const [claiming, setClaiming] = useState(false);
+
+  const handleClaimPackage = async () => {
+    setClaiming(true);
+    try {
+      const res = await fetch("/api/packages/claim", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ packageName: canonicalIdentifier }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        warning?: string;
+        claimedBy?: string;
+      };
+      if (res.status === 401) {
+        showToast({
+          title: "GitHub Sign-In Required",
+          message: "Sign in with your GitHub account to verify upstream repository ownership.",
+          type: "warning",
+        });
+        router.push(`/login?next=${encodeURIComponent(`/packages/${namespace}/${name}`)}`);
+        return;
+      }
+      if (!res.ok) {
+        throw new Error(data.error || "Unable to verify repository ownership.");
+      }
+      showToast({
+        title: "Package Ownership Claimed",
+        message:
+          data.warning ||
+          `${canonicalIdentifier} is now verified and owned by @${data.claimedBy || "you"}.`,
+        type: data.warning ? "warning" : "success",
+      });
+      router.refresh();
+    } catch (err) {
+      showToast({
+        title: "Claim Failed",
+        message: err instanceof Error ? err.message : "Could not claim package.",
+        type: "error",
+      });
+    } finally {
+      setClaiming(false);
+    }
+  };
 
   const handleRunPublicTool = () => {
     setIsExecuting(true);
@@ -126,12 +171,23 @@ export const PublicPackageDetailClient: React.FC<PublicPackageDetailClientProps>
               {pkg.verified ? (
                 <span className="inline-flex items-center gap-1 rounded-[4px] bg-emerald-50 px-2.5 py-0.5 font-mono text-xs font-semibold text-emerald-800 border border-emerald-300">
                   <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
-                  <span>Verified Package</span>
+                  <span>{pkg.claimStatus === "unclaimed" && pkg.sourceType === "mirrored" ? "Curated Mirror" : "Verified Package"}</span>
                 </span>
               ) : (
                 <span className="inline-flex items-center gap-1 rounded-[4px] bg-black/[0.04] px-2.5 py-0.5 font-mono text-xs font-semibold text-black/65 border border-black/15">
                   <Shield className="w-3.5 h-3.5 text-black/50" />
-                  <span>Community Package</span>
+                  <span>{pkg.sourceType === "indexed" ? "Community Index" : "Community Package"}</span>
+                </span>
+              )}
+              {(pkg.sourceType === "indexed" || pkg.sourceType === "mirrored") && pkg.claimStatus === "unclaimed" && (
+                <span className="inline-flex items-center gap-1 rounded-[4px] bg-amber-50 px-2.5 py-0.5 font-mono text-xs font-semibold text-amber-800 border border-amber-300">
+                  <span>Unclaimed Upstream</span>
+                </span>
+              )}
+              {pkg.status === "deprecated" && (
+                <span className="inline-flex items-center gap-1 rounded-[4px] bg-red-50 px-2.5 py-0.5 font-mono text-xs font-semibold text-red-700 border border-red-200">
+                  <AlertTriangle className="w-3.5 h-3.5" />
+                  <span>Upstream Removed</span>
                 </span>
               )}
             </div>
@@ -385,10 +441,33 @@ export const PublicPackageDetailClient: React.FC<PublicPackageDetailClientProps>
                     </dd>
                   </div>
                 )}
+                {pkg.upstreamRepo && (
+                  <div>
+                    <dt className="text-xs text-black/45 flex items-center gap-1.5 mb-1 font-mono uppercase">
+                      <GitBranch className="h-3.5 w-3.5" /> Upstream Source
+                    </dt>
+                    <dd>
+                      <a
+                        href={`https://github.com/${pkg.upstreamRepo}${
+                          pkg.upstreamPath
+                            ? `/tree/${encodeURIComponent(pkg.upstreamBranch || "main")}/${pkg.upstreamPath}`
+                            : ""
+                        }`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="font-medium text-[#1A5FED] hover:underline flex items-center gap-1 break-all"
+                      >
+                        {pkg.upstreamRepo}
+                        {pkg.upstreamPath ? `/${pkg.upstreamPath}` : ""}
+                        <ExternalLink className="h-3 w-3 shrink-0" />
+                      </a>
+                    </dd>
+                  </div>
+                )}
                 {pkg.repositoryUrl && (
                   <div>
                     <dt className="text-xs text-black/45 flex items-center gap-1.5 mb-1 font-mono uppercase">
-                      <GitBranch className="h-3.5 w-3.5" /> Repository
+                      <GitBranch className="h-3.5 w-3.5" /> {pkg.sourceType === "mirrored" ? "Mirror Repository" : "Repository"}
                     </dt>
                     <dd>
                       <a href={pkg.repositoryUrl} target="_blank" rel="noopener noreferrer" className="font-medium text-[#1A5FED] hover:underline flex items-center gap-1 break-all">
@@ -435,6 +514,35 @@ export const PublicPackageDetailClient: React.FC<PublicPackageDetailClientProps>
                 </div>
               </dl>
             </div>
+
+            {/* Author Ownership Claim Card for Unclaimed Curated Skills */}
+            {(pkg.sourceType === "indexed" || pkg.sourceType === "mirrored") &&
+              pkg.claimStatus === "unclaimed" &&
+              pkg.upstreamRepo && (
+                <div className="rounded-[8px] border border-amber-300/70 bg-amber-50/70 p-5">
+                  <h3 className="text-xs font-bold text-amber-900 mb-2 uppercase tracking-wider font-mono">
+                    [CLAIM THIS PACKAGE]
+                  </h3>
+                  <p className="text-xs text-amber-900/80 font-sans leading-relaxed mb-3">
+                    Curated automatically from{" "}
+                    <span className="font-mono font-semibold">{pkg.upstreamRepo}</span>. Are you the
+                    maintainer of this repository? Claim ownership via GitHub OAuth to manage releases directly.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={handleClaimPackage}
+                    disabled={claiming}
+                    className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-[6px] bg-black hover:bg-black/85 text-white font-mono text-xs font-semibold cursor-pointer disabled:opacity-50"
+                  >
+                    {claiming ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <ShieldCheck className="h-3.5 w-3.5" />
+                    )}
+                    <span>{claiming ? "Verifying GitHub Ownership..." : "Claim Package via GitHub"}</span>
+                  </button>
+                </div>
+              )}
 
             {/* Dependencies Section */}
             <div className="rounded-[8px] border border-black/5 bg-[#F7F7F7] p-5">
